@@ -17,6 +17,7 @@ os.environ["LLM_MODE"] = "mock"
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app.main import app  # noqa: E402
+from app.agent.router import route_intent  # noqa: E402
 from app.llm.gateway import ModelGateway  # noqa: E402
 from app.rag.service import Citation  # noqa: E402
 
@@ -66,6 +67,26 @@ def test_rag_answer_contains_citations(client: TestClient):
     assert result["tools"][0]["name"] == "knowledge_search"
 
 
+def test_product_search_filters_chinese_category_and_budget(client: TestClient):
+    headers = login(client, "user_001", "demo123")
+    conversation_id = new_conversation(client, headers)
+    result = send(client, headers, conversation_id, "预算400元，帮我推荐一款耳机")
+
+    assert result["intent"] == "PRODUCT_SEARCH"
+    content = result["message"]["content"]
+    assert "星澜 X1 蓝牙耳机" in content
+    assert "青轴 K87 机械键盘" not in content
+    assert "轻羽 M3 无线鼠标" not in content
+    assert "告诉我预算" not in content
+    assert "符合你的预算要求" in content
+
+    no_match = send(client, headers, conversation_id, "预算200元，推荐一款耳机")
+    no_match_content = no_match["message"]["content"]
+    assert "没有价格不超过 ¥200.00 的耳机" in no_match_content
+    assert "星澜 X1 蓝牙耳机" not in no_match_content
+    assert "不会推荐超出预算" in no_match_content
+
+
 def test_logistics_uses_owned_order(client: TestClient):
     headers = login(client, "user_001", "demo123")
     conversation_id = new_conversation(client, headers)
@@ -74,6 +95,43 @@ def test_logistics_uses_owned_order(client: TestClient):
     assert "ORD-10001" in result["message"]["content"]
     assert "上海分拨中心" in result["message"]["content"]
     assert result["tools"][0]["name"] == "get_logistics"
+
+
+def test_refund_uses_the_latest_order_from_this_conversation(client: TestClient):
+    headers = login(client, "user_001", "demo123")
+    conversation_id = new_conversation(client, headers)
+
+    viewed = send(client, headers, conversation_id, "查看 ORD-10001")
+    assert "ORD-10001" in viewed["message"]["content"]
+
+    follow_up = send(client, headers, conversation_id, "我想申请退款")
+    assert "请先告诉我要为哪个订单申请退款" not in follow_up["message"]["content"]
+    assert "ORD-10001" in follow_up["message"]["content"]
+    assert "运输中" in follow_up["message"]["content"]
+
+
+def test_refund_policy_question_stays_in_knowledge_qa(client: TestClient):
+    headers = login(client, "user_001", "demo123")
+    conversation_id = new_conversation(client, headers)
+
+    result = send(client, headers, conversation_id, "如果进水了还可以退款吗")
+    assert result["intent"] == "KNOWLEDGE_QA"
+    assert result["tools"][0]["name"] == "knowledge_search"
+    assert all(tool["name"] != "check_refund_eligibility" for tool in result["tools"])
+
+
+def test_seven_day_return_request_routes_to_business_workflow(client: TestClient):
+    assert route_intent("发起七天无理由退货申请", None, {}) == "REFUND_APPLY"
+    assert route_intent("我要为 ORD-10002 发起七天无理由退货申请", None, {}) == "REFUND_APPLY"
+    assert route_intent("如何发起七天无理由退货申请", None, {}) == "KNOWLEDGE_QA"
+
+    headers = login(client, "user_001", "demo123")
+    conversation_id = new_conversation(client, headers)
+    result = send(client, headers, conversation_id, "我要为 ORD-10002 发起七天无理由退货申请")
+    assert result["intent"] == "REFUND_APPLY"
+    assert "请确认" in result["message"]["content"]
+    assert result["tools"][0]["name"] == "check_refund_eligibility"
+    assert client.get("/api/v1/refunds", headers=headers).json() == []
 
 
 def test_cross_user_order_is_blocked(client: TestClient):
@@ -88,7 +146,7 @@ def test_refund_requires_reason_and_confirmation(client: TestClient):
     headers = login(client, "user_001", "demo123")
     conversation_id = new_conversation(client, headers)
 
-    first = send(client, headers, conversation_id, "键盘可以退款吗")
+    first = send(client, headers, conversation_id, "我要为键盘申请退款")
     assert "请说明退款原因" in first["message"]["content"]
 
     premature_confirmation = send(client, headers, conversation_id, "确认退款")
@@ -109,6 +167,32 @@ def test_refund_requires_reason_and_confirmation(client: TestClient):
 
     third = send(client, headers, new_conversation(client, headers), "键盘质量有问题，我要退款")
     assert "已有退款申请" in third["message"]["content"]
+
+    refunds = client.get("/api/v1/refunds", headers=headers)
+    assert refunds.status_code == 200
+    refund = next(item for item in refunds.json() if item["order_no"] == "ORD-10002")
+    assert refund["status"] == "SUBMITTED"
+
+    admin_headers = login(client, "admin_001", "admin123")
+    reviewed = client.post(
+        f"/api/v1/admin/refunds/{refund['id']}/review",
+        headers=admin_headers,
+        json={"action": "APPROVE", "note": "演示审核通过"},
+    )
+    assert reviewed.status_code == 200, reviewed.text
+    assert reviewed.json()["status"] == "APPROVED"
+
+    duplicate_review = client.post(
+        f"/api/v1/admin/refunds/{refund['id']}/review",
+        headers=admin_headers,
+        json={"action": "REJECT", "note": "重复审核"},
+    )
+    assert duplicate_review.status_code == 409
+
+    refreshed_refunds = client.get("/api/v1/refunds", headers=headers).json()
+    assert next(item for item in refreshed_refunds if item["id"] == refund["id"])["status"] == "APPROVED"
+    refreshed_orders = client.get("/api/v1/orders", headers=headers).json()
+    assert next(item for item in refreshed_orders if item["order_no"] == "ORD-10002")["status"] == "REFUNDED"
 
 
 def test_refund_remembers_it_is_waiting_for_an_order(client: TestClient):
@@ -237,7 +321,7 @@ def test_admin_can_claim_reply_and_release_customer_conversation(client: TestCli
     )
     assert reply.status_code == 200, reply.text
     assert reply.json()["metadata_json"]["sender_type"] == "human"
-    assert reply.json()["metadata_json"]["sender_name"] == "管理员"
+    assert reply.json()["metadata_json"]["sender_name"] == "演示管理员"
 
     customer_messages = client.get(
         f"/api/v1/conversations/{conversation_id}/messages",

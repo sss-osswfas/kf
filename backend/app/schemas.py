@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -44,6 +44,25 @@ class OrderView(BaseModel):
     amount_cents: int
     status: str
     created_at: datetime
+
+
+class RefundView(BaseModel):
+    id: str
+    refund_no: str
+    order_no: str
+    product_name: str
+    user_id: str
+    user_display_name: str
+    user_username: str
+    reason: str
+    amount_cents: int
+    status: str
+    created_at: datetime
+
+
+class RefundReviewRequest(BaseModel):
+    action: Literal["APPROVE", "REJECT"]
+    note: str = Field(default="", max_length=500)
 
 
 class LogisticsEventView(BaseModel):

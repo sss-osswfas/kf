@@ -52,6 +52,7 @@ class KnowledgeService:
         self.index: VectorStoreIndex | None = None
 
     def initialize(self) -> None:
+        # 启动时读取 Markdown 知识文档。
         documents: list[Document] = []
         for path in sorted(self.knowledge_dir.glob("*.md")):
             text = path.read_text(encoding="utf-8")
@@ -59,6 +60,7 @@ class KnowledgeService:
         if not documents:
             self.index = None
             return
+        # 文档分块并建立向量索引，重叠内容用于减少语义截断。
         splitter = SentenceSplitter(chunk_size=360, chunk_overlap=60)
         self.index = VectorStoreIndex.from_documents(
             documents,
@@ -70,6 +72,7 @@ class KnowledgeService:
     def retrieve(self, query: str, top_k: int = 3) -> list[Citation]:
         if self.index is None:
             return []
+        # 召回相关度最高的资料，并过滤低相关结果。
         retriever = self.index.as_retriever(similarity_top_k=top_k)
         results = retriever.retrieve(query)
         citations: list[Citation] = []
@@ -94,4 +97,3 @@ def _find_section(text: str) -> str | None:
         if line.startswith("##"):
             return line.lstrip("# ")
     return None
-

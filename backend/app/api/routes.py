@@ -13,7 +13,7 @@ from ..agent.graph import CustomerServiceGraph
 from ..core.database import get_db
 from ..core.security import create_token, get_current_user, require_admin, verify_password
 from ..llm.gateway import ModelGateway
-from ..models import AuditLog, Conversation, HandoffRequest, Message, Order, Product, User, utcnow
+from ..models import AuditLog, Conversation, HandoffRequest, Message, Order, Product, RefundRequest, User, utcnow
 from ..providers.mock_business import BusinessError, dashboard_counts
 from ..rag.service import KnowledgeService
 from ..schemas import (
@@ -28,6 +28,8 @@ from ..schemas import (
     AdminConversationView,
     OrderView,
     ProductView,
+    RefundReviewRequest,
+    RefundView,
     UserView,
 )
 
@@ -83,6 +85,17 @@ def build_router(knowledge: KnowledgeService, model: ModelGateway) -> APIRouter:
             for row in rows
         ]
 
+    @router.get("/refunds", response_model=list[RefundView])
+    def refunds(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> list[dict]:
+        rows = list(
+            db.scalars(
+                select(RefundRequest)
+                .where(RefundRequest.user_id == user.id)
+                .order_by(RefundRequest.created_at.desc())
+            )
+        )
+        return [_refund_view(db, row) for row in rows]
+
     @router.post("/conversations", response_model=ConversationView)
     def create_conversation(
         payload: ConversationCreate,
@@ -130,7 +143,10 @@ def build_router(knowledge: KnowledgeService, model: ModelGateway) -> APIRouter:
         user: User = Depends(get_current_user),
         db: Session = Depends(get_db),
     ) -> ChatResponse:
+        # 请求入口：先校验当前用户只能访问自己的会话。
         conversation = _owned_conversation(db, conversation_id, user.id)
+
+        # 读取最近消息，作为大模型理解追问的短期上下文。
         recent_messages = list(
             db.scalars(
                 select(Message)
@@ -150,6 +166,8 @@ def build_router(knowledge: KnowledgeService, model: ModelGateway) -> APIRouter:
                 content = f"{content}\n{image_marker}".strip()
             if content:
                 conversation_history.append({"role": message.role, "content": content})
+
+        # 当前消息先持久化，图片以附件元数据保存。
         user_message = Message(conversation_id=conversation.id, role="user", content=payload.content)
         if payload.image_data:
             user_message.metadata_json = {
@@ -164,6 +182,7 @@ def build_router(knowledge: KnowledgeService, model: ModelGateway) -> APIRouter:
             conversation.title = payload.content[:28] or "图片咨询"
         db.commit()
 
+        # 人工客服已接管时暂停 AI 回复，避免人工与 AI 同时回答。
         active_handoff = _active_handoff(db, conversation.id)
         if conversation.status == "HUMAN" and active_handoff and active_handoff.status == "ASSIGNED":
             _record_admin_audit(
@@ -177,6 +196,7 @@ def build_router(knowledge: KnowledgeService, model: ModelGateway) -> APIRouter:
             return ChatResponse(message=None, intent="HUMAN_HANDOFF", suggestions=[])
 
         try:
+            # 将消息、最近上下文和图片交给 LangGraph 工作流处理。
             result = await CustomerServiceGraph(db, conversation, knowledge, model).run(
                 payload.content,
                 conversation_history,
@@ -190,6 +210,7 @@ def build_router(knowledge: KnowledgeService, model: ModelGateway) -> APIRouter:
                 "suggestions": ["查看我的订单", "转人工"],
             }
 
+        # 保存回答及意图、引用、工具轨迹，供前端展示和后续审计。
         metadata = {
             "intent": result.get("intent", "UNKNOWN"),
             "citations": result.get("citations", []),
@@ -326,6 +347,69 @@ def build_router(knowledge: KnowledgeService, model: ModelGateway) -> APIRouter:
         db.refresh(message)
         return message
 
+    @router.get("/admin/refunds", response_model=list[RefundView])
+    def admin_refunds(
+        _: User = Depends(require_admin),
+        db: Session = Depends(get_db),
+    ) -> list[dict]:
+        rows = list(db.scalars(select(RefundRequest).order_by(RefundRequest.created_at.desc())))
+        return [_refund_view(db, row) for row in rows]
+
+    @router.post("/admin/refunds/{refund_id}/review", response_model=RefundView)
+    def review_refund(
+        refund_id: str,
+        payload: RefundReviewRequest,
+        admin: User = Depends(require_admin),
+        db: Session = Depends(get_db),
+    ) -> dict:
+        # 管理员只能审核待处理申请，防止重复批准或驳回。
+        refund = db.get(RefundRequest, refund_id)
+        if refund is None:
+            raise HTTPException(status_code=404, detail="退款申请不存在")
+        if refund.status != "SUBMITTED":
+            raise HTTPException(status_code=409, detail="该退款申请已经审核，不能重复操作")
+
+        order = db.get(Order, refund.order_id)
+        refund.status = "APPROVED" if payload.action == "APPROVE" else "REJECTED"
+        if payload.action == "APPROVE" and order is not None:
+            order.status = "REFUNDED"
+
+        # 审核结果写入最近会话，用户端可以直接收到处理通知。
+        conversation = db.scalar(
+            select(Conversation)
+            .where(Conversation.user_id == refund.user_id)
+            .order_by(Conversation.updated_at.desc())
+        )
+        action_text = "已批准" if payload.action == "APPROVE" else "已驳回"
+        if conversation is not None:
+            notification = Message(
+                conversation_id=conversation.id,
+                role="assistant",
+                content=(
+                    f"您的模拟退款申请 {refund.refund_no} {action_text}。"
+                    + (f"\n审核备注：{payload.note.strip()}" if payload.note.strip() else "")
+                ),
+                metadata_json={
+                    "sender_type": "human",
+                    "sender_name": admin.display_name,
+                    "refund_no": refund.refund_no,
+                    "refund_status": refund.status,
+                },
+            )
+            db.add(notification)
+            conversation.updated_at = utcnow()
+
+        # 管理员的审核动作同时写入审计日志。
+        _record_admin_audit(
+            db,
+            user_id=admin.id,
+            conversation_id=conversation.id if conversation else None,
+            event_type="REFUND_APPROVED" if payload.action == "APPROVE" else "REFUND_REJECTED",
+            payload={"refund_no": refund.refund_no, "note": payload.note.strip()},
+        )
+        db.commit()
+        return _refund_view(db, refund)
+
     @router.get("/admin/dashboard", response_model=DashboardView)
     def dashboard(_: User = Depends(require_admin), db: Session = Depends(get_db)) -> dict[str, int]:
         return dashboard_counts(db)
@@ -437,7 +521,7 @@ def _record_admin_audit(
     db: Session,
     *,
     user_id: str,
-    conversation_id: str,
+    conversation_id: str | None,
     event_type: str,
     payload: dict,
 ) -> None:
@@ -473,4 +557,23 @@ def _admin_conversation_view(db: Session, conversation: Conversation) -> dict:
         "handoff_status": handoff.status if handoff else None,
         "created_at": conversation.created_at,
         "updated_at": conversation.updated_at,
+    }
+
+
+def _refund_view(db: Session, refund: RefundRequest) -> dict:
+    order = db.get(Order, refund.order_id)
+    product = db.get(Product, order.product_id) if order else None
+    user = db.get(User, refund.user_id)
+    return {
+        "id": refund.id,
+        "refund_no": refund.refund_no,
+        "order_no": order.order_no if order else "unknown",
+        "product_name": product.name if product else "未知商品",
+        "user_id": refund.user_id,
+        "user_display_name": user.display_name if user else "未知用户",
+        "user_username": user.username if user else "unknown",
+        "reason": refund.reason,
+        "amount_cents": refund.amount_cents,
+        "status": refund.status,
+        "created_at": refund.created_at,
     }

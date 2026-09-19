@@ -22,6 +22,7 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Plus,
+  ReceiptText,
   SearchCheck,
   Send,
   ShieldCheck,
@@ -30,9 +31,10 @@ import {
   Wrench,
   X,
 } from 'lucide-vue-next'
-import { api, clearToken, setToken, type Conversation, type DemoAccount, type Message, type MessageAttachment, type Order, type User } from './services/api'
+import { api, clearToken, setToken, type Conversation, type DemoAccount, type Message, type MessageAttachment, type Order, type Refund, type User } from './services/api'
 import AdminDashboard from './components/AdminDashboard.vue'
 import AdminConversations from './components/AdminConversations.vue'
+import AdminRefunds from './components/AdminRefunds.vue'
 
 const user = ref<User | null>(null)
 const accounts = ref<DemoAccount[]>([])
@@ -40,6 +42,7 @@ const conversations = ref<Conversation[]>([])
 const activeConversation = ref<Conversation | null>(null)
 const messages = ref<Message[]>([])
 const orders = ref<Order[]>([])
+const refunds = ref<Refund[]>([])
 const input = ref('')
 const loading = ref(false)
 const loginLoading = ref('')
@@ -51,7 +54,7 @@ const photoInput = ref<HTMLInputElement | null>(null)
 const cameraInput = ref<HTMLInputElement | null>(null)
 const selectedImage = ref<MessageAttachment | null>(null)
 const attachmentMenuOpen = ref(false)
-const adminView = ref<'dashboard' | 'conversations'>('dashboard')
+const adminView = ref<'dashboard' | 'conversations' | 'refunds'>('dashboard')
 let messagePoller: number | undefined
 
 const starterPrompts = [
@@ -74,6 +77,12 @@ const statusMap: Record<string, string> = {
   DELIVERED: '已签收',
   CANCELLED: '已取消',
   REFUNDED: '已退款',
+}
+
+const refundStatusMap: Record<string, string> = {
+  SUBMITTED: '待管理员审核',
+  APPROVED: '已批准',
+  REJECTED: '已驳回',
 }
 
 onMounted(async () => {
@@ -114,11 +123,13 @@ async function loadWorkspace() {
     activeConversation.value = null
     messages.value = []
     orders.value = []
+    refunds.value = []
     return
   }
-  const [conversationRows, orderRows] = await Promise.all([api.conversations(), api.orders()])
+  const [conversationRows, orderRows, refundRows] = await Promise.all([api.conversations(), api.orders(), api.refunds()])
   conversations.value = conversationRows
   orders.value = orderRows
+  refunds.value = refundRows
   if (conversationRows.length) {
     await selectConversation(conversationRows[0])
   } else {
@@ -160,7 +171,7 @@ async function send(content?: string) {
   loading.value = true
   await scrollBottom()
   try {
-    const result = await api.sendMessage(activeConversation.value.id, text, attachment)
+    await api.sendMessage(activeConversation.value.id, text, attachment)
     messages.value = await api.messages(activeConversation.value.id)
     const refreshed = await api.conversations()
     conversations.value = refreshed
@@ -179,7 +190,13 @@ async function send(content?: string) {
 async function refreshCustomerMessages() {
   if (user.value?.role === 'ADMIN' || !activeConversation.value || loading.value) return
   try {
-    const rows = await api.messages(activeConversation.value.id)
+    const [rows, orderRows, refundRows] = await Promise.all([
+      api.messages(activeConversation.value.id),
+      api.orders(),
+      api.refunds(),
+    ])
+    orders.value = orderRows
+    refunds.value = refundRows
     const latestId = messages.value[messages.value.length - 1]?.id
     const nextLatestId = rows[rows.length - 1]?.id
     if (rows.length !== messages.value.length || latestId !== nextLatestId) {
@@ -191,7 +208,7 @@ async function refreshCustomerMessages() {
   }
 }
 
-function switchAdminView(view: 'dashboard' | 'conversations') {
+function switchAdminView(view: 'dashboard' | 'conversations' | 'refunds') {
   adminView.value = view
   sidebarOpen.value = false
 }
@@ -306,6 +323,7 @@ function formatMoney(cents: number) {
         <nav class="admin-navigation">
           <button :class="{ active: adminView === 'dashboard' }" @click="switchAdminView('dashboard')"><LayoutDashboard :size="18" /><span>运营概览</span></button>
           <button :class="{ active: adminView === 'conversations' }" @click="switchAdminView('conversations')"><MessagesSquare :size="18" /><span>用户会话</span></button>
+          <button :class="{ active: adminView === 'refunds' }" @click="switchAdminView('refunds')"><ReceiptText :size="18" /><span>退款审核</span></button>
         </nav>
       </template>
       <template v-else>
@@ -328,6 +346,7 @@ function formatMoney(cents: number) {
 
     <AdminDashboard v-if="user.role === 'ADMIN' && adminView === 'dashboard'" />
     <AdminConversations v-else-if="user.role === 'ADMIN' && adminView === 'conversations'" />
+    <AdminRefunds v-else-if="user.role === 'ADMIN' && adminView === 'refunds'" />
 
     <section v-else class="chat-workspace">
       <header class="workspace-header">
@@ -424,6 +443,16 @@ function formatMoney(cents: number) {
               <div><strong>{{ order.product_name }}</strong><small>{{ order.order_no }}</small></div>
               <div class="order-tail"><span :class="`status-${order.status.toLowerCase()}`">{{ statusMap[order.status] || order.status }}</span><strong>{{ formatMoney(order.amount_cents) }}</strong></div>
             </button>
+          </div>
+        </section>
+        <section class="context-section">
+          <div class="section-title"><span><ReceiptText :size="17" /> 退款申请</span><small>{{ refunds.length }} 条</small></div>
+          <div class="refund-list">
+            <article v-for="refund in refunds" :key="refund.id">
+              <div><strong>{{ refund.product_name }}</strong><small>{{ refund.refund_no }} · {{ refund.order_no }}</small></div>
+              <div class="refund-tail"><span :class="`refund-${refund.status.toLowerCase()}`">{{ refundStatusMap[refund.status] || refund.status }}</span><strong>{{ formatMoney(refund.amount_cents) }}</strong></div>
+            </article>
+            <p v-if="!refunds.length" class="empty-refunds">暂无退款申请</p>
           </div>
         </section>
         <section class="context-section validation-section">

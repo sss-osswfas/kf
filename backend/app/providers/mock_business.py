@@ -37,20 +37,26 @@ class MockBusinessProvider:
     def search_products(self, query: str = "") -> list[Product]:
         statement = select(Product).order_by(Product.price_cents)
         products = list(self.db.scalars(statement))
-        keywords = [item for item in re.split(r"\s+", query.strip()) if item]
-        if not keywords:
+        normalized_query = re.sub(r"\s+", "", query.lower())
+        if not normalized_query:
             return products
+
+        # 中文推荐语通常没有空格，按商品别名提取类别，避免整句匹配失败后返回全部商品。
         matched = [
             product
             for product in products
-            if any(
-                keyword.lower() in f"{product.name} {product.category} {product.description} {product.attributes}".lower()
-                for keyword in keywords
-            )
+            if any(alias.lower() in normalized_query for alias in _product_aliases(product.name))
         ]
+
+        budget_cents = extract_budget_cents(query)
+        if budget_cents is not None:
+            # 用户给出预算后必须严格过滤，空结果也不能退回超预算商品。
+            return [product for product in (matched or products) if product.price_cents <= budget_cents]
+
         return matched or products
 
     def list_orders(self) -> list[Order]:
+        # 所有订单查询都限定为当前登录用户。
         return list(
             self.db.scalars(
                 select(Order)
@@ -79,6 +85,7 @@ class MockBusinessProvider:
         )
         if order is None:
             raise BusinessError("ORDER_NOT_FOUND", "没有找到这个订单")
+        # 即使知道订单号，也不能访问其他用户的订单。
         if order.user_id != self.user_id:
             self.audit("SECURITY_ORDER_ACCESS_DENIED", {"order_no": order_no})
             self.db.commit()
@@ -95,6 +102,7 @@ class MockBusinessProvider:
         )
 
     def refund_eligibility(self, order: Order) -> tuple[bool, str]:
+        # 写操作前再次校验重复申请和订单状态。
         existing = self.db.scalar(select(RefundRequest).where(RefundRequest.order_id == order.id))
         if existing is not None:
             return False, f"该订单已有退款申请 {existing.refund_no}，当前状态为 {existing.status}"
@@ -105,6 +113,7 @@ class MockBusinessProvider:
         return True, "订单满足演示退款条件"
 
     def create_refund(self, order: Order, reason: str, idempotency_key: str) -> RefundRequest:
+        # 幂等键避免重复点击或网络重试产生多张退款单。
         existing = self.db.scalar(
             select(RefundRequest).where(RefundRequest.idempotency_key == idempotency_key)
         )
@@ -160,6 +169,7 @@ class MockBusinessProvider:
         return handoff
 
     def audit(self, event_type: str, payload: dict) -> None:
+        # 记录关键业务与安全事件，便于管理员追踪。
         self.db.add(
             AuditLog(
                 user_id=self.user_id,
@@ -190,3 +200,16 @@ def _product_aliases(name: str) -> list[str]:
             aliases.append(alias)
     return aliases
 
+
+def extract_budget_cents(text: str) -> int | None:
+    """提取“预算400元”“400以内”等常见价格上限。"""
+    normalized = re.sub(r"\s+", "", text.lower())
+    patterns = [
+        r"(?:预算|不超过|不高于|低于|小于)(\d+(?:\.\d+)?)\s*(?:元|块|人民币|rmb)?",
+        r"(\d+(?:\.\d+)?)\s*(?:元|块|人民币|rmb)?(?:以内|以下)",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, normalized)
+        if match:
+            return int(float(match.group(1)) * 100)
+    return None

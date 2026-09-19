@@ -9,6 +9,7 @@ from ..rag.service import Citation
 
 class ModelGateway:
     def __init__(self) -> None:
+        # 通过 OpenAI 兼容协议统一适配百炼文本模型和视觉模型。
         self.mode = settings.llm_mode
         self.model: ChatOpenAI | None = None
         self.vision_model: ChatOpenAI | None = None
@@ -44,16 +45,20 @@ class ModelGateway:
             if citations:
                 return self._mock_answer(question, citations)
             return "当前模型未配置图片理解能力，请先配置视觉模型后再发送图片。"
+        # System Prompt 约束模型只基于资料回答，不能自行声明业务操作成功。
         messages = [
             SystemMessage(
                 content=(
                     "你是智能客服。只能根据知识资料、用户图片和最近对话回答，不得虚构政策、价格、库存或承诺。"
                     "收到图片时先描述图片中明确可见的事实，再结合知识资料给出建议；不能仅凭图片执行退款或其他业务操作。"
+                    "知识问答节点只能解释规则，不得声称已经创建、提交、发起或完成退款、退货、工单等业务操作；"
+                    "只有后端业务工具返回成功结果后，系统才能告知用户操作已经完成。"
                     "结合最近对话理解用户追问，回答简洁清楚，并在对应句末标注引用编号，例如[1]。"
                     "资料不足时明确说明。"
                 )
             )
         ]
+        # 仅携带最近 5 条消息，并限制单条长度以控制 Token 和上下文干扰。
         for item in (conversation_history or [])[-5:]:
             content = str(item.get("content") or "").strip()[:1000]
             if not content:
@@ -64,6 +69,7 @@ class ModelGateway:
                 messages.append(AIMessage(content=content))
         prompt = f"用户当前问题：{question or '请分析这张图片，并结合资料给出客服建议。'}\n\n可用资料：\n{context or '暂无可用知识资料，请明确说明依据不足。'}"
         if image_data:
+            # 图片咨询使用多模态消息格式，并优先选择视觉模型。
             messages.append(
                 HumanMessage(
                     content=[
@@ -74,6 +80,7 @@ class ModelGateway:
             )
         else:
             messages.append(HumanMessage(content=prompt))
+        # 真正发起模型请求并返回自然语言回答。
         response = await active_model.ainvoke(messages)
         return str(response.content)
 

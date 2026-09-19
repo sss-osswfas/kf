@@ -75,6 +75,20 @@ export interface Order {
   created_at: string
 }
 
+export interface Refund {
+  id: string
+  refund_no: string
+  order_no: string
+  product_name: string
+  user_id: string
+  user_display_name: string
+  user_username: string
+  reason: string
+  amount_cents: number
+  status: 'SUBMITTED' | 'APPROVED' | 'REJECTED'
+  created_at: string
+}
+
 export interface DemoAccount {
   username: string
   password: string
@@ -159,6 +173,7 @@ export const api = {
       }),
     }),
   orders: () => request<Order[]>('/orders'),
+  refunds: () => request<Refund[]>('/refunds'),
   adminConversations: () => request<AdminConversation[]>('/admin/conversations'),
   adminMessages: (conversationId: string) => request<Message[]>(`/admin/conversations/${conversationId}/messages`),
   claimConversation: (conversationId: string) =>
@@ -169,6 +184,12 @@ export const api = {
     request<Message>(`/admin/conversations/${conversationId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content }),
+    }),
+  adminRefunds: () => request<Refund[]>('/admin/refunds'),
+  reviewRefund: (refundId: string, action: 'APPROVE' | 'REJECT', note: string) =>
+    request<Refund>(`/admin/refunds/${refundId}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ action, note }),
     }),
   dashboard: () => request<Dashboard>('/admin/dashboard'),
   knowledge: () => request<KnowledgeDocument[]>('/admin/knowledge'),

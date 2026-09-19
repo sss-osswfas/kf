@@ -4,12 +4,13 @@ import re
 from typing import Any, TypedDict
 from uuid import uuid4
 
+from sqlalchemy import select
 from langgraph.graph import END, START, StateGraph
 from sqlalchemy.orm import Session
 
 from ..llm.gateway import ModelGateway
-from ..models import Conversation, Order
-from ..providers.mock_business import BusinessError, MockBusinessProvider
+from ..models import Conversation, Message, Order
+from ..providers.mock_business import BusinessError, MockBusinessProvider, extract_budget_cents
 from ..rag.service import KnowledgeService
 from .router import route_intent
 
@@ -53,6 +54,7 @@ class CustomerServiceGraph:
 
     def _build_graph(self):
         workflow = StateGraph(AgentState)
+        # 每个节点对应一种客服能力，route 节点负责选择后续流程。
         workflow.add_node("route", self._route)
         workflow.add_node("knowledge", self._knowledge)
         workflow.add_node("products", self._products)
@@ -62,6 +64,7 @@ class CustomerServiceGraph:
         workflow.add_node("ticket", self._ticket)
         workflow.add_node("handoff", self._handoff)
         workflow.add_edge(START, "route")
+        # 根据识别出的意图进入知识、订单、退款等对应节点。
         workflow.add_conditional_edges(
             "route",
             lambda state: state["intent"],
@@ -85,12 +88,14 @@ class CustomerServiceGraph:
         history: list[dict[str, str]] | None = None,
         image_data: str | None = None,
     ) -> AgentState:
+        # LangGraph 的统一运行入口，状态中同时携带消息、历史和图片。
         result = await self.graph.ainvoke(
             {"message": message, "history": history or [], "image_data": image_data}
         )
         return AgentState(result)
 
     def _route(self, state: AgentState) -> AgentState:
+        # 结合当前消息和未完成的业务状态判断意图。
         intent = route_intent(
             state["message"],
             self.conversation.active_intent,
@@ -102,6 +107,7 @@ class CustomerServiceGraph:
         return {"intent": intent}
 
     async def _knowledge(self, state: AgentState) -> AgentState:
+        # 先检索当前问题；召回不足时再加入最近用户消息补充语境。
         citations = self.knowledge.retrieve(state["message"])
         if not citations:
             recent_user_messages = [
@@ -135,13 +141,36 @@ class CustomerServiceGraph:
         }
 
     def _products(self, state: AgentState) -> AgentState:
-        products = self.provider.search_products(state["message"])[:3]
-        lines = ["我从当前商品库中找到这些选项："]
+        message = state["message"]
+        budget_cents = extract_budget_cents(message)
+        products = self.provider.search_products(message)[:3]
+        category = next((word for word in ["耳机", "键盘", "显示器", "鼠标"] if word in message), "商品")
+
+        if not products:
+            budget_text = f"¥{budget_cents / 100:.2f}" if budget_cents is not None else "当前条件"
+            return {
+                "content": (
+                    f"当前商品库中没有价格不超过 {budget_text} 的{category}。"
+                    "我不会推荐超出预算的商品，你可以提高预算或查看其他品类。"
+                ),
+                "tools": [{"name": "search_products", "status": "completed", "summary": "没有符合筛选条件的商品"}],
+                "suggestions": ["预算 400 元，推荐一款耳机", "查看全部商品"],
+            }
+
+        if budget_cents is not None:
+            lines = [f"在不超过 ¥{budget_cents / 100:.2f} 的预算内，我找到这些{category}："]
+        else:
+            lines = ["我从当前商品库中找到这些选项："]
         for product in products:
             lines.append(
                 f"- {product.name}：¥{product.price_cents / 100:.2f}，{product.description}（库存 {product.stock}）"
             )
-        lines.append("你可以告诉我预算和主要用途，我会进一步缩小范围。")
+        if budget_cents is None:
+            lines.append("你可以补充预算和主要用途，我会进一步缩小范围。")
+        elif len(products) == 1:
+            lines.append("这款商品符合你的预算要求。")
+        else:
+            lines.append("以上商品都在你的预算范围内，可以再告诉我主要用途以便继续筛选。")
         return {
             "content": "\n".join(lines),
             "tools": [{"name": "search_products", "status": "completed", "summary": f"返回 {len(products)} 个真实模拟商品"}],
@@ -154,6 +183,7 @@ class CustomerServiceGraph:
             order = self.provider.find_order(text)
             if order is None:
                 return self._order_clarification()
+            self._remember_order(order)
             content = _format_order(order)
             summary = f"读取订单 {order.order_no}"
         else:
@@ -167,7 +197,7 @@ class CustomerServiceGraph:
         }
 
     def _logistics(self, state: AgentState) -> AgentState:
-        order = self.provider.find_order(state["message"])
+        order = self._resolve_order(state["message"])
         if order is None:
             return self._order_clarification("请告诉我要查询哪个订单的物流。")
         events = self.provider.logistics(order)
@@ -190,8 +220,9 @@ class CustomerServiceGraph:
         data = dict(self.conversation.state_data or {})
         pending = data.get("refund")
 
+        # 退款状态机：依次补齐订单、退款原因和最终确认。
         if pending and pending.get("stage") == "WAITING_ORDER":
-            order = self.provider.find_order(message)
+            order = self._resolve_order(message)
             if order is None:
                 return self._order_clarification("请告诉我要为哪个订单申请退款。")
             return self._start_refund(order, message, data)
@@ -217,6 +248,7 @@ class CustomerServiceGraph:
                     "suggestions": ["确认退款", "取消"],
                 }
             order = self.provider.get_order(pending["order_no"])
+            # 只有用户明确确认后，才调用业务层创建退款申请。
             refund = self.provider.create_refund(
                 order,
                 pending["reason"],
@@ -233,7 +265,7 @@ class CustomerServiceGraph:
                 "suggestions": ["查看我的订单", "退款多久到账？"],
             }
 
-        order = self.provider.find_order(message)
+        order = self._resolve_order(message)
         if order is None:
             data["refund"] = {"stage": "WAITING_ORDER"}
             self._save_refund_state(data)
@@ -241,11 +273,12 @@ class CustomerServiceGraph:
         return self._start_refund(order, message, data)
 
     def _start_refund(self, order: Order, message: str, data: dict) -> AgentState:
+        data["last_order_no"] = order.order_no
         eligible, reason = self.provider.refund_eligibility(order)
         if not eligible:
             self._clear_refund_state()
             return {
-                "content": f"暂时不能为 {order.order_no} 创建退款：{reason}。",
+                "content": f"暂时不能为 {order.order_no} 创建退款：{reason.replace(order.status, _status(order.status))}。",
                 "tools": [{"name": "check_refund_eligibility", "status": "completed", "summary": reason}],
                 "suggestions": ["创建售后工单", "转人工", "查看我的订单"],
             }
@@ -265,7 +298,7 @@ class CustomerServiceGraph:
         return self._refund_confirmation(order, extracted_reason)
 
     def _ticket(self, state: AgentState) -> AgentState:
-        order = self.provider.find_order(state["message"], require_specific=True)
+        order = self._resolve_order(state["message"], require_specific=True)
         ticket = self.provider.create_ticket(state["message"], order)
         order_text = f"，关联订单 {order.order_no}" if order else ""
         return {
@@ -315,6 +348,50 @@ class CustomerServiceGraph:
         self.conversation.state_data = data
         self.db.commit()
 
+    def _resolve_order(self, message: str, require_specific: bool = True) -> Order | None:
+        """优先解析明确订单，再使用当前会话最近操作的订单。"""
+        # 优先解析当前消息中的订单，再使用会话记住的最近订单。
+        order = self.provider.find_order(message, require_specific=require_specific)
+        if order is not None:
+            self._remember_order(order)
+            return order
+
+        last_order_no = (self.conversation.state_data or {}).get("last_order_no")
+        if last_order_no:
+            try:
+                return self.provider.get_order(last_order_no)
+            except BusinessError:
+                pass
+
+        # 兼容旧会话：从历史用户消息中恢复最近订单号。
+        recent_user_messages = list(
+            self.db.scalars(
+                select(Message)
+                .where(Message.conversation_id == self.conversation.id, Message.role == "user")
+                .order_by(Message.created_at.desc())
+                .limit(12)
+            )
+        )
+        for previous in recent_user_messages:
+            match = re.search(r"ORD-\d{5}", previous.content, re.IGNORECASE)
+            if not match:
+                continue
+            try:
+                order = self.provider.get_order(match.group(0).upper())
+            except BusinessError:
+                continue
+            self._remember_order(order)
+            return order
+        return None
+
+    def _remember_order(self, order: Order) -> None:
+        data = dict(self.conversation.state_data or {})
+        if data.get("last_order_no") == order.order_no:
+            return
+        data["last_order_no"] = order.order_no
+        self.conversation.state_data = data
+        self.db.commit()
+
 
 def _format_order(order: Order) -> str:
     return (
@@ -342,5 +419,5 @@ def _is_cancel(message: str) -> bool:
 
 
 def _extract_refund_reason(message: str) -> str | None:
-    markers = ["质量", "坏了", "异常", "不喜欢", "买错", "按键", "故障", "破损"]
+    markers = ["质量", "坏了", "异常", "不喜欢", "买错", "按键", "故障", "破损", "七天无理由"]
     return message if any(marker in message for marker in markers) else None
